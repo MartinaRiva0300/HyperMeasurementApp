@@ -703,7 +703,7 @@ class MeasurePanel(QWidget):
 
     # -- small spin helpers --------------------------------------------------
     def _mm_spin(self, val):
-        s = QDoubleSpinBox(); s.setRange(0.0, 50.0); s.setDecimals(3)
+        s = QDoubleSpinBox(); s.setRange(-15.0, 15.0); s.setDecimals(3)
         s.setSingleStep(0.1); s.setValue(val); s.setSuffix(" mm"); return s
 
     def _um_spin(self, val):

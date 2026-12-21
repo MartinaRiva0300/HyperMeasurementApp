@@ -3,11 +3,8 @@ analysis.py -- hyperspectral cube analysis, ported from the hsiAnalysis MATLAB
 suite (github.com/hyperpolimi/hsiAnalysis):
 
   - saturation_mask        : flag pixels that clipped anywhere in the scan
-  - roi_average            : masked spatial mean/std spectrum (excludes saturated)
-  - svd_denoise            : low-rank spectral denoise (SVD score truncation)
   - peak_wavelength_map    : per-pixel wavelength of the spectral maximum
   - peak_intensity_map     : per-pixel spectral maximum
-  - spectral_angle_map     : SAM distance of every pixel to a reference spectrum
 
 All operate on a real spectral cube of shape (n_freq, h, w) and a 1-D
 wavelength axis (n_freq,). Pure numpy.
@@ -26,41 +23,6 @@ def saturation_mask(datacube, sat_level):
     return np.any(cube >= float(sat_level), axis=0)
 
 
-def roi_average(cube, mask=None):
-    """Spatial mean & std spectrum over the cube, excluding masked pixels.
-
-    `mask` (h, w) True = exclude (e.g. saturated). Returns (mean, std), each
-    (n_freq,). Pixels are NaN-averaged so partially-empty ROIs still work.
-    """
-    cube = np.asarray(cube, dtype=float)
-    n_freq, h, w = cube.shape
-    flat = cube.reshape(n_freq, h * w)
-    if mask is not None:
-        valid = ~np.asarray(mask, dtype=bool).reshape(-1)
-        if not valid.any():
-            nan = np.full(n_freq, np.nan)
-            return nan, nan
-        flat = flat[:, valid]
-    return flat.mean(axis=1), flat.std(axis=1)
-
-
-def svd_denoise(cube, k):
-    """Low-rank denoise: keep the k strongest SVD components of the (pixels x
-    bands) matrix and reconstruct. Removes spatially-incoherent noise while
-    preserving the dominant spectral structure. k>=min(pixels,bands) is a no-op.
-    """
-    cube = np.asarray(cube, dtype=np.float32)   # keep the spectrum float32
-    n_freq, h, w = cube.shape
-    X = cube.reshape(n_freq, h * w).T          # (pixels, bands)
-    k = int(max(1, min(k, min(X.shape))))
-    if k >= min(X.shape):
-        return cube
-    mu = X.mean(axis=0, keepdims=True)
-    U, S, Vt = np.linalg.svd(X - mu, full_matrices=False)
-    Xk = (U[:, :k] * S[:k]) @ Vt[:k] + mu
-    return Xk.T.reshape(n_freq, h, w).astype(np.float32)
-
-
 def peak_wavelength_map(cube, wavelengths):
     """(h, w) wavelength (same units as `wavelengths`) of the per-pixel max."""
     cube = np.asarray(cube, dtype=float)
@@ -72,46 +34,3 @@ def peak_wavelength_map(cube, wavelengths):
 def peak_intensity_map(cube):
     """(h, w) per-pixel spectral maximum."""
     return np.max(np.asarray(cube, dtype=float), axis=0)
-
-
-def continuum_line_image(cube, wavelengths, line, left, right):
-    """Per-pixel continuum-subtracted line image (see CONTINUUM_SUBTRACTION.md).
-
-    Estimates the local continuum UNDER a narrow emission line from two "shoulder"
-    bands, subtracts that linear baseline across the line band, and averages the
-    residual -> (h, w) line-emission map. This removes a smooth broadband (thermal)
-    continuum and isolates the resonant line structure.
-
-    `line`, `left`, `right` are (lo, hi) wavelength bands in the SAME units as
-    `wavelengths`. Returns None if any band contains no samples (out of range).
-    """
-    cube = np.asarray(cube, dtype=float)
-    wl = np.asarray(wavelengths, dtype=float)
-    lm = (wl >= line[0]) & (wl <= line[1])           # line band
-    lsh = (wl >= left[0]) & (wl <= left[1])          # left shoulder
-    rsh = (wl >= right[0]) & (wl <= right[1])        # right shoulder
-    if not (lm.any() and lsh.any() and rsh.any()):
-        return None
-    wl_l, wl_r = wl[lsh].mean(), wl[rsh].mean()
-    b_L = cube[lsh].mean(axis=0)                      # (h, w) continuum @ wl_l
-    b_R = cube[rsh].mean(axis=0)                      # (h, w) continuum @ wl_r
-    slope = (b_R - b_L) / (wl_r - wl_l + 1e-12)       # (h, w) baseline slope
-    wll = wl[lm]                                      # in-line wavelengths
-    baseline = b_L[None] + slope[None] * (wll[:, None, None] - wl_l)
-    return (cube[lm] - baseline).mean(axis=0)         # (h, w)
-
-
-def spectral_angle_map(cube, reference):
-    """Spectral Angle Mapper: per-pixel angle (radians) between each spectrum
-    and `reference` (n_freq,). 0 = identical spectral shape; larger = different.
-    Invariant to per-pixel intensity scaling.
-    """
-    cube = np.asarray(cube, dtype=float)
-    ref = np.asarray(reference, dtype=float).ravel()
-    n_freq, h, w = cube.shape
-    X = cube.reshape(n_freq, h * w)                 # (bands, pixels)
-    num = ref @ X                                   # (pixels,)
-    den = np.linalg.norm(ref) * np.linalg.norm(X, axis=0)
-    den[den == 0] = np.nan
-    cos = np.clip(num / den, -1.0, 1.0)
-    return np.arccos(cos).reshape(h, w)

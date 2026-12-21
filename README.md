@@ -170,13 +170,11 @@ instruments/          drivers + shared DSP
 Twins/calibration/      parameters_{cal,int}.txt  spectral + motor calibration
 selftest_acquisition.py  headless mock-camera + simulated-stage acquisition test
 dump_h5_layout.py     print the exact HDF5 layout a measurement produces
-docs/                 ACQUISITION_APP.md (architecture) + CONTINUUM_SUBTRACTION.md
+docs/                 ACQUISITION_APP.md (architecture)
 ```
 
 See **[docs/ACQUISITION_APP.md](docs/ACQUISITION_APP.md)** for a full technical
-walk-through of the architecture, and
-**[docs/CONTINUUM_SUBTRACTION.md](docs/CONTINUUM_SUBTRACTION.md)** for the
-per-pixel continuum-subtraction method used to isolate the resonant line image.
+walk-through of the architecture.
 
 ## Setup (one time)
 

@@ -59,6 +59,9 @@ class ForgeSwirCamera(CameraInterface):
         self._average_count = 1
         self._binning = 1          # on-sensor (hardware) NxN binning; re-applied on connect
         self._binning_options = (1,)   # supported factors, read from the node on connect
+        # Snap mode: software-triggered single frames (one TriggerSoftware -> one
+        # image) instead of free-running. Remembered so a reconnect re-applies it.
+        self._snap_mode = False
         # True exposure range, read from the hardware on connect; defaults until then.
         self._exp_min_ms = EXP_MIN_MS
         self._exp_max_ms = EXP_MAX_MS
@@ -126,6 +129,10 @@ class ForgeSwirCamera(CameraInterface):
         self._read_exposure_limits()
         # Re-apply the remembered exposure (a fresh process starts at DEFAULT).
         self.set_exposure(self._desired_exposure_ms)
+        # _configure() put the camera back in free-run; restore snap mode if a
+        # reconnect happened in the middle of a scan.
+        if self._snap_mode:
+            self._apply_trigger_nodes(True)
         self.refresh_temperatures()
         self.status.message = (
             f"Forge SWIR connected ({self.status.width}x{self.status.height}, "
@@ -197,14 +204,78 @@ class ForgeSwirCamera(CameraInterface):
         """
         if self._cam is None or not self.status.acquiring:
             return None
+        return self._grab_averaged(self._grab_one)
+
+    def snap(self) -> np.ndarray | None:
+        """ONE new frame on demand (snap mode): fire TriggerSoftware, then read
+        the image it produced. The exposure starts AFTER the call, so the frame
+        is never one captured during a previous stage move. With software
+        averaging on, N triggered frames are averaged."""
+        if self._cam is None or not self.status.acquiring or not self._snap_mode:
+            return None
+        PySpin = self._spin
+        # Wait at least the exposure + readout; the plain fetch timeout is too
+        # short for long exposures.
+        timeout_ms = int(self.status.exposure_ms) + self.fetch_timeout_ms
+
+        def trigger_and_grab():
+            try:
+                PySpin.CCommandPtr(self._nodemap.GetNode("TriggerSoftware")).Execute()
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"[forge] TriggerSoftware failed: {e}")
+                return None
+            return self._grab_one(timeout_ms)
+
+        return self._grab_averaged(trigger_and_grab)
+
+    def set_snap_mode(self, enabled: bool) -> None:
+        """True: software-triggered single frames (TriggerSelector=FrameStart,
+        TriggerSource=Software, TriggerMode=On, AcquisitionMode stays Continuous,
+        so acquisition is started ONCE and each TriggerSoftware gives one image).
+        False: back to free-running. Trigger nodes are changed with the stream
+        stopped; in snap mode the stream must be running to serve triggers."""
+        self._snap_mode = bool(enabled)
+        if self._cam is None:
+            return
+        was = self.status.acquiring
+        try:
+            if was:
+                self.stop_acquisition()
+            self._apply_trigger_nodes(self._snap_mode)
+        finally:
+            if was or self._snap_mode:
+                self.start_acquisition()
+
+    def _apply_trigger_nodes(self, enabled: bool) -> bool:
+        """Set the trigger nodes for snap mode (enabled) or free-run. Selector and
+        source are only writable while TriggerMode is Off, so it is set last."""
+        self._set_enum("TriggerMode", "Off")
+        if not enabled:
+            self.status.message = "Free-running"
+            return True
+        ok = (self._set_enum("TriggerSelector", "FrameStart")
+              and self._set_enum("TriggerSource", "Software")
+              and self._set_enum("TriggerMode", "On"))
+        if ok:
+            self.status.message = "Snap mode (software trigger)"
+            logger.info(f"[forge] {self.status.message}")
+        else:
+            self._set_enum("TriggerMode", "Off")
+            self.status.message = "Snap mode FAILED: software trigger not available"
+            logger.warning(f"[forge] {self.status.message}")
+        return ok
+
+    def _grab_averaged(self, grab) -> np.ndarray | None:
+        """One frame from `grab()`, or the mean of `average_count` of them when
+        software averaging is on (Spinnaker has no on-camera averaging)."""
         n = max(1, self._average_count)
         if n == 1:
-            frame = self._grab_one()
+            frame = grab()
         else:
             acc = None
             got = 0
             for _ in range(n):
-                f = self._grab_one()
+                f = grab()
                 if f is None:
                     continue
                 acc = f.astype(np.float32) if acc is None else acc + f
@@ -218,11 +289,12 @@ class ForgeSwirCamera(CameraInterface):
         self.status.raw_peak_count = float(frame.max())
         return frame
 
-    def _grab_one(self) -> np.ndarray | None:
+    def _grab_one(self, timeout_ms: int | None = None) -> np.ndarray | None:
         """Retrieve a single complete image as a uint16 array (copied)."""
         image = None
         try:
-            image = self._cam.GetNextImage(self.fetch_timeout_ms)
+            image = self._cam.GetNextImage(
+                self.fetch_timeout_ms if timeout_ms is None else int(timeout_ms))
             if image.IsIncomplete():
                 return None
             # GetNDArray() is a VIEW into Spinnaker's buffer -- copy before
@@ -356,15 +428,22 @@ class ForgeSwirCamera(CameraInterface):
         try:
             if was_streaming:
                 self.stop_acquisition()
+            # Width/Height/Offsets are in BINNED pixels and the camera only clamps
+            # them when the maximum shrinks -- it never grows them back. So record
+            # the current readout area in SENSOR pixels and restore the same area
+            # after the change (else 2x2 -> 1x1 leaves a 640x512 corner crop).
+            nm = self._nodemap
+            old_b = max(1, int(self._binning))
+            try:
+                area = [int(PySpin.CIntegerPtr(nm.GetNode(n)).GetValue()) * old_b
+                        for n in ("OffsetX", "OffsetY", "Width", "Height")]
+            except Exception:  # noqa: BLE001
+                area = None
             applied = self._apply_binning_nodes(binning)
             self._binning = applied
             self.status.binning = applied
-            try:
-                nm = self._nodemap
-                self.status.width = int(PySpin.CIntegerPtr(nm.GetNode("Width")).GetValue())
-                self.status.height = int(PySpin.CIntegerPtr(nm.GetNode("Height")).GetValue())
-            except Exception:  # noqa: BLE001
-                pass
+            self._restore_area(area, applied)
+            self._refresh_geometry()
             self.status.message = (f"Binning {applied}x{applied} "
                                    f"-> {self.status.width}x{self.status.height}")
             logger.info(f"[forge] {self.status.message}")
@@ -375,6 +454,28 @@ class ForgeSwirCamera(CameraInterface):
             if was_streaming:
                 self.start_acquisition()
             self._refresh_frame_rate()   # binning changes the resulting rate
+
+    def _restore_area(self, area, binning: int) -> None:
+        """Re-apply a readout area given in SENSOR pixels (ox, oy, w, h) at the
+        new binning factor: offsets to 0, size to the new maximum, then the
+        scaled size and offsets (each snapped by _set_int_node). area=None ->
+        full frame. Assumes the stream is stopped."""
+        PySpin = self._spin
+        nm = self._nodemap
+        self._set_int_node("OffsetX", 0)
+        self._set_int_node("OffsetY", 0)
+        wmax = int(PySpin.CIntegerPtr(nm.GetNode("Width")).GetMax())
+        hmax = int(PySpin.CIntegerPtr(nm.GetNode("Height")).GetMax())
+        self._set_int_node("Width", wmax)
+        self._set_int_node("Height", hmax)
+        if not area:
+            return
+        b = max(1, int(binning))
+        ox, oy, w, h = (v // b for v in area)
+        self._set_int_node("Width", min(w, wmax))      # size first (offsets are 0)
+        self._set_int_node("Height", min(h, hmax))
+        self._set_int_node("OffsetX", ox)
+        self._set_int_node("OffsetY", oy)
 
     def _set_int_node(self, name: str, value) -> int | None:
         """Clamp `value` to an integer node's [min, max], snap DOWN to its

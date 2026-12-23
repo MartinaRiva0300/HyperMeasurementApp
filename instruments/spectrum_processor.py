@@ -9,8 +9,8 @@ from pathlib import Path
 # ----------------------------------------------------------------------------
 # Defaults
 # ----------------------------------------------------------------------------
-DEFAULT_START_MM = 23.8     # Default start position (mm)
-DEFAULT_STOP_MM = 24.8      # Default stop position (mm)
+DEFAULT_START_MM = 0     # Default start position (mm)
+DEFAULT_STOP_MM = 0.5      # Default stop position (mm)
 DEFAULT_N_STEPS = 120       # Default number of steps
 DEFAULT_WL_START = 0.4      # Spectrum display start (µm) -- Forge SWIR band
 DEFAULT_WL_STOP = 1.7       # Spectrum display stop (µm)  -- IMX990 cut-off
@@ -42,15 +42,6 @@ class SpectrumProcessor:
             import pandas as pd
 
             cal_path = Path(self.calibration_file)
-            if not cal_path.exists():
-                alt_paths = [
-                    Path(r"C:\Users\mguizzardi\Desktop\Camera python\TWINS FILE\Twins\calibration\parameters_cal.txt"),
-                    Path(r".\Twins\calibration\parameters_cal.txt"),
-                ]
-                for alt in alt_paths:
-                    if alt.exists():
-                        cal_path = alt
-                        break
 
             if cal_path.exists():
                 ref = pd.read_csv(cal_path, sep="\t", header=None)

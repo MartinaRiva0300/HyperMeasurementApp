@@ -30,20 +30,24 @@ def _set_attrs(node, mapping) -> None:
     """Write a flat dict as HDF5 attributes, coercing what h5py cannot store.
 
     Nested dicts / lists of dicts / None have no attribute representation, so
-    they are JSON-encoded rather than dropped."""
+    they are JSON-encoded rather than dropped. Anything h5py still refuses
+    (lists of strings, mixed/ragged lists, arrays too big for an attribute)
+    falls back to JSON text too, so one odd setting can never abort a save."""
     for key, value in (mapping or {}).items():
-        if value is None:
-            node.attrs[key] = "None"
-            continue
-        if isinstance(value, (str, bytes, bool, int, float, np.generic)):
-            node.attrs[key] = value
-            continue
-        if isinstance(value, (list, tuple)):
-            arr = np.asarray(value)
-            # Object/ragged arrays (e.g. lists of dicts) can't be attributes.
-            if arr.dtype == object:
-                node.attrs[key] = json.dumps(value, default=str)
-            else:
+        key = str(key)
+        try:
+            if value is None:
+                node.attrs[key] = "None"
+            elif isinstance(value, (str, bytes, bool, int, float, np.generic)):
+                node.attrs[key] = value
+            elif isinstance(value, (list, tuple, np.ndarray)):
+                arr = np.asarray(value)
+                if arr.dtype.kind not in "biuf":     # strings/objects -> JSON
+                    raise TypeError
                 node.attrs[key] = arr
-            continue
-        node.attrs[key] = json.dumps(value, default=str)
+            else:
+                raise TypeError
+        except Exception:  # noqa: BLE001
+            if isinstance(value, np.ndarray):
+                value = value.tolist()
+            node.attrs[key] = json.dumps(value, default=str)

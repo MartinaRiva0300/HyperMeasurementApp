@@ -63,6 +63,10 @@ class MainWindow(QMainWindow):
         self._bg_accum = None            # accumulator during capture
         self.bg_average_frames = 16      # frames averaged for a background
         self.latest_frame = None
+        # Single-frame (snap) acquisition used by the scans: request counter and
+        # the last answer from the camera worker, as (snap_id, frame or None).
+        self._snap_counter = 0
+        self._snap_result = None
         self.latest_status = {}        # most recent camera status (for metadata)
         self.last_display_frame = None
         self._display_levels = (0.0, 16383.0)
@@ -107,6 +111,8 @@ class MainWindow(QMainWindow):
             self.stages_panel.twins_ctl,
             frame_source=lambda: self.latest_frame,
             roi_provider=self.get_roi_bounds,
+            snap_source=self.snap_frame,
+            snap_mode=self.set_snap_mode,
             save_dir=os.path.join(self.save_dir, "twins"))
         controls_tabs.addTab(
             self._make_tab([self.stages_panel.twins_group, self.twins_scan_panel]),
@@ -115,6 +121,8 @@ class MainWindow(QMainWindow):
             self.stages_panel,
             frame_source=lambda: self.latest_frame,
             roi_provider=self.get_roi_bounds,
+            snap_source=self.snap_frame,
+            snap_mode=self.set_snap_mode,
             roi_show=self.set_roi_visible,
             bg_provider=lambda: (self.background_frame, self.use_bg_subtraction),
             # Save Measurement files into the SAME folder set in the camera Save group.
@@ -891,6 +899,8 @@ class MainWindow(QMainWindow):
                     self._apply_status(packet["status"])
                 elif packet["type"] == "frame":
                     latest_frame_packet = packet
+                elif packet["type"] == "snap_failed":
+                    self._snap_result = (packet.get("snap_id"), None)
         except queue.Empty:
             pass
 
@@ -903,7 +913,38 @@ class MainWindow(QMainWindow):
             if len(frame_shape) == 2 and frame_shape[0] > 0 and frame_shape[1] > 0:
                 frame = self.shared_frame[: frame_shape[0], : frame_shape[1]].copy()
         if frame is not None:
+            snap_id = latest_frame_packet.get("snap_id")
+            if snap_id is not None:
+                # Hand the snapped frame to the waiting scan thread BEFORE the
+                # (slower) display update.
+                self._snap_result = (snap_id, frame)
             self._apply_frame(frame)
+
+    def set_snap_mode(self, enabled: bool) -> None:
+        """Camera to single-frame (software trigger) mode for a scan, or back to
+        free-running. Queued in order, so it takes effect before later snaps."""
+        self.control_queue.put({"type": "snap_mode", "value": bool(enabled)})
+
+    def snap_frame(self, timeout_s: float | None = None):
+        """Acquire ONE new frame on demand and return it (None on failure or
+        timeout). Called from the scan thread: sends a "snap" request to the
+        camera worker and waits for the frame tagged with the same id, so a frame
+        that was already in flight can never be taken for it."""
+        self._snap_counter += 1
+        sid = self._snap_counter
+        if timeout_s is None:
+            s = self.latest_status or {}
+            exp_s = float(s.get("exposure_ms") or 0.0) / 1000.0
+            avg = max(1, int(s.get("average_count") or 1))
+            timeout_s = 3.0 + 2.0 * exp_s * avg
+        self.control_queue.put({"type": "snap", "id": sid})
+        deadline = time.time() + timeout_s
+        while time.time() < deadline:
+            res = self._snap_result
+            if res is not None and res[0] == sid:
+                return res[1]
+            time.sleep(0.001)
+        return None
 
     def _measurement_metadata(self) -> dict:
         """Camera state embedded into the saved Measurement hypercube metadata."""

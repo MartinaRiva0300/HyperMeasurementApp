@@ -102,7 +102,6 @@ class HyperViewer(QWidget):
         self.z_values = []       # list of z (mm) or None
         self.sat_masks = []      # list of (h, w) bool or None
         self.sel_px = None       # (row, col) in ROI
-        self._cont_regions = []  # shaded band overlays on the spectrum plot
         # Lazy mode: a callable z_index -> cube, used for big Z-series files so
         # only the current position's cube is held in RAM.
         self.cube_loader = None
@@ -144,27 +143,6 @@ class HyperViewer(QWidget):
         self.combo_cmap.currentTextChanged.connect(self._apply_cmap)
         ctl.addWidget(QLabel("Colors:")); ctl.addWidget(self.combo_cmap, 1)
         left.addLayout(ctl)
-
-        # Continuum-line bands (line + two shoulders, µm). Only relevant/visible
-        # when Map = "Continuum line"; a linear continuum estimated from the two
-        # shoulders is subtracted under the line band, per pixel.
-        def _band(lo, hi):
-            a = QDoubleSpinBox(); b = QDoubleSpinBox()
-            for s, v in ((a, lo), (b, hi)):
-                s.setDecimals(3); s.setRange(0.1, 100.0); s.setSuffix(" µm")
-                s.setSingleStep(0.005); s.setValue(v)
-                s.valueChanged.connect(self._on_continuum_changed)
-            return a, b
-        self.cont_row_w = QWidget()
-        crow = QHBoxLayout(self.cont_row_w); crow.setContentsMargins(0, 0, 0, 0)
-        self.spin_line0, self.spin_line1 = _band(3.965, 4.050)
-        self.spin_lsh0, self.spin_lsh1 = _band(3.900, 3.955)
-        self.spin_rsh0, self.spin_rsh1 = _band(4.060, 4.120)
-        crow.addWidget(QLabel("Line")); crow.addWidget(self.spin_line0); crow.addWidget(self.spin_line1)
-        crow.addWidget(QLabel("L")); crow.addWidget(self.spin_lsh0); crow.addWidget(self.spin_lsh1)
-        crow.addWidget(QLabel("R")); crow.addWidget(self.spin_rsh0); crow.addWidget(self.spin_rsh1)
-        self.cont_row_w.setVisible(False)
-        left.addWidget(self.cont_row_w)
 
         # Remember the colormap choice across sessions (and in the standalone viewer).
         self._cmap_settings = QtCore.QSettings(SETTINGS_ORG, "HyperViewer")
@@ -283,16 +261,6 @@ class HyperViewer(QWidget):
             return self.sat_masks[zi]
         return None
 
-    def _reference_spectrum(self, cube):
-        """Reference spectrum for SAM: the selected pixel, else the ROI mean."""
-        if self.sel_px is not None:
-            row, col = self.sel_px
-            _, h, w = cube.shape
-            if 0 <= row < h and 0 <= col < w:
-                return cube[:, row, col]
-        from instruments.analysis import roi_average
-        return roi_average(cube, self._current_mask())[0]
-
     def _show_cube(self, z_idx: int) -> None:
         z = self.z_values[z_idx] if z_idx < len(self.z_values) else None
         self.lbl_z_val.setText("-" if z is None else f"{z:.4f} mm")
@@ -304,8 +272,6 @@ class HyperViewer(QWidget):
         if cube is None:
             return
         mode = self.combo_map.currentText()
-        self.cont_row_w.setVisible(mode == "Continuum line")
-        self._update_continuum_overlay()
         if mode == "λ scrub":
             # cube is (n_freq, h, w); axis 0 = wavelength, driven by our slider.
             self.map_view.setImage(cube, xvals=self.wavelengths, autoLevels=True)
@@ -318,17 +284,8 @@ class HyperViewer(QWidget):
         from instruments import analysis as A
         if mode == "Peak λ":
             img = A.peak_wavelength_map(cube, self.wavelengths)
-        elif mode == "Peak intensity":
+        else:  # Peak intensity
             img = A.peak_intensity_map(cube)
-        elif mode == "Continuum line":
-            ln, ls, rs = self._continuum_bands()
-            img = A.continuum_line_image(cube, self.wavelengths, ln, ls, rs)
-            if img is None:
-                self.wl_slider.setEnabled(False)
-                self.lbl_wl_val.setText("bands out of range")
-                return
-        else:  # SAM
-            img = A.spectral_angle_map(cube, self._reference_spectrum(cube))
         img = np.asarray(img, dtype=float)
         mask = self._current_mask()
         if mask is not None:
@@ -337,34 +294,6 @@ class HyperViewer(QWidget):
         # No wavelength axis on a 2-D map -> the slider doesn't apply.
         self.wl_slider.setEnabled(False)
         self.lbl_wl_val.setText(f"{mode} map")
-
-    def _continuum_bands(self):
-        """(line, left_shoulder, right_shoulder) bands (µm), each (lo, hi)."""
-        return (tuple(sorted((self.spin_line0.value(), self.spin_line1.value()))),
-                tuple(sorted((self.spin_lsh0.value(), self.spin_lsh1.value()))),
-                tuple(sorted((self.spin_rsh0.value(), self.spin_rsh1.value()))))
-
-    def _on_continuum_changed(self, *args) -> None:
-        if self.combo_map.currentText() == "Continuum line":
-            self._refresh_map()
-
-    def _update_continuum_overlay(self) -> None:
-        """Shade the line + shoulder bands on the pixel spectrum plot so they can
-        be positioned on the resonance / clean continuum. Cleared in other modes."""
-        for reg in self._cont_regions:
-            self.spec_plot.removeItem(reg)
-        self._cont_regions = []
-        if self.combo_map.currentText() != "Continuum line":
-            return
-        ln, ls, rs = self._continuum_bands()
-        for (lo, hi), rgba in ((ln, (232, 89, 12, 45)),      # line = orange
-                               (ls, (77, 171, 247, 40)),     # shoulders = blue
-                               (rs, (77, 171, 247, 40))):
-            reg = pg.LinearRegionItem([lo, hi], movable=False,
-                                      brush=pg.mkBrush(*rgba), pen=pg.mkPen(None))
-            reg.setZValue(-10)
-            self.spec_plot.addItem(reg)
-            self._cont_regions.append(reg)
 
     def _on_z_changed(self, idx: int) -> None:
         # In lazy mode self.cubes is empty -> count by z_values instead.
@@ -405,9 +334,6 @@ class HyperViewer(QWidget):
         if 0 <= row < h and 0 <= col < w:
             self.sel_px = (row, col)
             self._update_spectrum()
-            # SAM is referenced to the selected pixel -> recompute the map.
-            if self.combo_map.currentText().startswith("SAM"):
-                self._refresh_map()
 
     def _update_spectrum(self) -> None:
         cube = self._current_cube()
@@ -462,12 +388,14 @@ class MeasurePanel(QWidget):
     sig_warn = QtCore.pyqtSignal(str, str)  # (title, message) -> modal warning on the GUI thread
 
     def __init__(self, stages_panel, frame_source, roi_provider,
-                 roi_show=None, bg_provider=None, save_dir_provider=None,
+                 snap_source=None, snap_mode=None, roi_show=None, bg_provider=None, save_dir_provider=None,
                  meta_provider=None, save_dir: str = r"C:\temp\measurement") -> None:
         super().__init__()
         self.sp = stages_panel
         self.frame_source = frame_source      # the attribute self.frame_source is storing a function 
         self.roi_provider = roi_provider      # () -> (r0,r1,c0,c1) or None (full frame)
+        self.snap_source = snap_source        # () -> ONE new software-triggered frame
+        self.snap_mode = snap_mode            # (bool) -> camera snap mode on/off
         self.roi_show = roi_show              # (bool) -> toggle the on-image ROI box
         self.bg_provider = bg_provider        # () -> (background_frame|None, subtract_bool)
         self.save_dir_provider = save_dir_provider  # () -> current save folder (camera)
@@ -974,7 +902,8 @@ class MeasurePanel(QWidget):
         try:
             from instruments.analysis import saturation_mask
             from instruments.subtwinslv import bin_image
-            scanner = TwinsScanner(self.sp.twins, self.frame_source)
+            scanner = TwinsScanner(self.sp.twins, self.frame_source,
+                                   snap=self.snap_source, snap_mode=self.snap_mode)
             proc = HyperspectralProcessor()
             cubes, zvals, masks, wls = [], [], [], None
             complex_cubes = []

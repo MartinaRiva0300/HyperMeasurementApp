@@ -46,13 +46,13 @@ PM_PER_MM = 1_000_000_000        # picometres per millimetre (MCS2 linear units)
 # >>> TUNE THESE TO YOUR RIG <<<
 # SLC-1750 nominal travel. Verify against the label on YOUR positioner before
 # trusting absolute moves -- the UI spin-box range is derived from this.
-TRAVEL_MM = 50.0                 # SLC-1750 closed-loop travel range (mm)
+TRAVEL_MM = 31.0                 # SLC-1750 closed-loop travel range (mm)
 
 # TWINS wedge park positions (mm). These are interferometer-specific -- tune
 # HOME/SAFE and the scan range to YOUR TWINS unit and its ZPD (see the Measure
 # tab defaults and instruments/calibration.py).
-HOME_POSITION_MM = 19.0          # parked/working position after referencing
-SAFE_POSITION_MM = 25.0          # parked position on disconnect
+HOME_POSITION_MM = 0.0          # parked/working position after referencing
+SAFE_POSITION_MM = 0.0          # parked position on disconnect
 
 # -- MCS2 motion defaults (converted to pm at connect) ------------------------
 DEFAULT_VELOCITY_MM_S = 5.0      # closed-loop move velocity

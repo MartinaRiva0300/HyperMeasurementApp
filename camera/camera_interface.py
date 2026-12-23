@@ -86,6 +86,15 @@ class CameraInterface(ABC):
     def reset_roi(self) -> None:
         """Restore full-frame readout (offset 0, maximum Width/Height)."""
 
+    def set_snap_mode(self, enabled: bool) -> None:
+        """Switch between free-running streaming (False) and on-demand single
+        frames (True, see snap). Default: no-op (camera keeps free-running)."""
+
+    def snap(self) -> np.ndarray | None:
+        """Acquire ONE new frame on demand (snap mode). Default: the next
+        streamed frame, for backends without a software trigger."""
+        return self.get_frame()
+
     @abstractmethod
     def get_status(self) -> CameraStatus:
         """Return the latest backend status."""

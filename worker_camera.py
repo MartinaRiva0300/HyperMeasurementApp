@@ -53,7 +53,7 @@ def publish_status(frame_queue: mp.Queue, status: CameraStatus) -> None:
     })
 
 
-def publish_frame(frame_queue, frame, shared_frame=None) -> None:
+def publish_frame(frame_queue, frame, shared_frame=None, snap_id=None) -> None:
     # The frame is passed through exactly as read from the sensor -- no software
     # flip. If the image needs mirroring, use the camera's own ReverseX/ReverseY.
     # ascontiguousarray so the shared-memory write and the embedded ndarray
@@ -76,6 +76,8 @@ def publish_frame(frame_queue, frame, shared_frame=None) -> None:
         "type": "frame",
         "shape": (frame_height, frame_width),
     }
+    if snap_id is not None:          # answer to a "snap" command (single frame)
+        packet["snap_id"] = snap_id
     if shared_frame is None:
         packet["frame"] = frame
     else:
@@ -127,6 +129,8 @@ def camera_worker(frame_queue: mp.Queue, control_queue: mp.Queue, camera_config:
     # Whether we WANT to be streaming (intent). Stays True across a link drop so
     # auto-reconnect keeps retrying even after status.acquiring flips to False.
     should_stream = camera is not None and camera.status.acquiring
+    # Snap mode (during a scan): no free-run grabbing; one frame per "snap".
+    snap_mode = False
     last_status_push = 0.0
     last_frame_time = time.time()
     last_reconnect_try = 0.0
@@ -199,6 +203,29 @@ def camera_worker(frame_queue: mp.Queue, control_queue: mp.Queue, camera_config:
                         publish_status(frame_queue, camera.get_status())
                     should_stream = False
                     continue
+                if cmd_type == "snap_mode":
+                    snap_mode = bool(command.get("value"))
+                    if hasattr(camera, "set_snap_mode"):
+                        camera.set_snap_mode(snap_mode)
+                    last_frame_time = time.time()
+                    publish_status(frame_queue, camera.get_status())
+                    continue
+                if cmd_type == "snap":
+                    # One software-triggered frame, tagged with the request id so
+                    # the scan knows it is THIS frame (not an older one in flight).
+                    frame = camera.snap() if hasattr(camera, "snap") else None
+                    if frame is not None:
+                        publish_frame(frame_queue, frame, shared_frame,
+                                      snap_id=command.get("id"))
+                    else:
+                        if frame_queue.full():
+                            try:
+                                frame_queue.get_nowait()
+                            except queue.Empty:
+                                pass
+                        frame_queue.put({"type": "snap_failed", "snap_id": command.get("id")})
+                    last_frame_time = time.time()
+                    continue
                 if cmd_type == "read_temp":
                     if hasattr(camera, "refresh_temperatures"):
                         try:
@@ -209,6 +236,12 @@ def camera_worker(frame_queue: mp.Queue, control_queue: mp.Queue, camera_config:
                     continue
             except queue.Empty:
                 pass
+
+            if snap_mode:
+                # Frames come only from "snap" commands: no free-run grab (it would
+                # just time out waiting for a trigger) and no auto-reconnect.
+                time.sleep(0.001)
+                continue
 
             loop_start = time.time()
             frame = camera.get_frame()

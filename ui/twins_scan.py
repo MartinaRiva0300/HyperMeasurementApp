@@ -35,11 +35,14 @@ class TwinsScanPanel(QWidget):
     sig_status = QtCore.pyqtSignal(str)
 
     def __init__(self, twins_ctl, frame_source, roi_provider=None,
+                 snap_source=None, snap_mode=None,
                  save_dir: str = r"C:\temp\twins") -> None:
         super().__init__()
         self.twins_ctl = twins_ctl              # StageController (has .driver, .run, .busy)
         self.frame_source = frame_source        # () -> 2D frame or None
         self.roi_provider = roi_provider        # () -> (r0,r1,c0,c1) or None (full frame)
+        self.snap_source = snap_source          # () -> ONE new software-triggered frame
+        self.snap_mode = snap_mode              # (bool) -> camera snap mode on/off
         self.save_dir = save_dir
         self.scanner = None
         self._abort = False
@@ -267,7 +270,8 @@ class TwinsScanPanel(QWidget):
         frames = self.spin_frames.value()   # frames averaged per point, saved with the scan
 
         # Run the scan 
-        self.scanner = TwinsScanner(drv, self.frame_source)
+        self.scanner = TwinsScanner(drv, self.frame_source,
+                                    snap=self.snap_source, snap_mode=self.snap_mode)
         self._abort = False
         self.btn_scan.setEnabled(False)
         self.btn_stop.setEnabled(True)

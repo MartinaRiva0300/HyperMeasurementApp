@@ -40,9 +40,16 @@ def bin_image(img: np.ndarray, factor: int) -> np.ndarray:
 # ===========================================================================
 class TwinsScanner:
     def __init__(self, stage, frame_source: FrameSource,
-                 calibration_file: Optional[str] = None) -> None:
+                 calibration_file: Optional[str] = None,
+                 snap: Optional[FrameSource] = None,
+                 snap_mode: Optional[Callable[[bool], None]] = None) -> None:
         self.stage = stage
-        self.frame_source = frame_source
+        self.frame_source = frame_source   # latest streamed frame (free-running)
+        # Single-frame acquisition: snap() returns ONE new frame exposed after the
+        # call (software trigger); snap_mode(bool) switches the camera into/out of
+        # that mode. Without a snap callable, the latest streamed frame is used.
+        self.snap = snap if snap is not None else frame_source
+        self.snap_mode = snap_mode
         self.processor = SpectrumProcessor(calibration_file)
         self.positions = None
         self.interferogram = None
@@ -75,17 +82,44 @@ class TwinsScanner:
             if dropped < discard:           # skip a possibly in-flight frame
                 dropped += 1
                 continue
-            sl = np.asarray(frame, dtype=np.float32)
-            # Subtract the captured background (same ROI crop) BEFORE binning, so
-            # the interferogram is background-corrected fixed-pattern-wise.
-            if background is not None and background.shape == sl.shape:
-                sl = sl - np.asarray(background, dtype=np.float32)
-            if roi is not None:
-                sl = sl[roi[0]:roi[1], roi[2]:roi[3]]
-            sl = bin_image(sl, bin_factor)
+            sl = self._process_frame(frame, roi, bin_factor, background)
             acc = sl.copy() if acc is None else acc + sl
             count += 1
         return None if acc is None else acc / count
+
+    @staticmethod
+    def _process_frame(frame, roi: Roi, bin_factor: int, background):
+        """float32 frame -> background-subtracted, ROI-cropped, binned slice."""
+        sl = np.asarray(frame, dtype=np.float32)
+        # Subtract the captured background (same ROI crop) BEFORE binning, so
+        # the interferogram is background-corrected fixed-pattern-wise.
+        if background is not None and background.shape == sl.shape:
+            sl = sl - np.asarray(background, dtype=np.float32)
+        if roi is not None:
+            sl = sl[roi[0]:roi[1], roi[2]:roi[3]]
+        return bin_image(sl, bin_factor)
+
+    def _snap_roi_slice(self, roi: Roi, frames_avg: int, bin_factor: int = 1,
+                        background=None, retries: int = 2):
+        """Average `frames_avg` single frames, each acquired ON DEMAND with snap()
+        at the current wedge position. The exposure of a snapped frame starts after
+        the request, i.e. after the stage has stopped and settled, so no frame has
+        to be discarded. A failed snap is retried `retries` times; returns None if
+        the camera still delivers nothing."""
+        acc = None
+        count = 0
+        for _ in range(max(1, frames_avg)):
+            frame = None
+            for _ in range(1 + max(0, retries)):
+                frame = self.snap()
+                if frame is not None:
+                    break
+            if frame is None:
+                return None
+            sl = self._process_frame(frame, roi, bin_factor, background)
+            acc = sl.copy() if acc is None else acc + sl
+            count += 1
+        return acc / count
 
     def _wait_for_stream(self, should_abort=None, status_cb=None,
                          timeout_s: float = 60.0, need: int = 5,
@@ -130,41 +164,69 @@ class TwinsScanner:
                   status_cb: Optional[Callable[[str], None]] = None):
         """Scan the TWINS wedge storing the full 2-D ROI at each position.
 
-        Step-scan: move -> wait_for_stop -> settle -> average `frames_avg` FRESH
-        frames (see _read_roi_slice). Returns (positions_mm, datacube) with shape
+        Step-scan: move -> wait_for_stop -> settle -> average `frames_avg` SINGLE
+        frames, each snapped on demand with the camera in software-trigger mode
+        (see _snap_roi_slice). Returns (positions_mm, datacube) with shape
         (n_taken, h, w). `progress(i, n, pos, value)` is called per point, where
         value is the ROI-mean (for a live interferogram preview).
+
+        The previous free-running modality (wait for the frame in progress,
+        discard one, average fresh streamed frames -- _read_roi_slice) is kept
+        commented out in the loop below; `discard_frames` only applies to it.
         """
         targets = np.linspace(start_mm, stop_mm, int(n_steps))
         positions = []
         cube = []
-        for i, target in enumerate(targets):
-            if should_abort is not None and should_abort():
-                break
-            self.stage.move_to(float(target))
-            self.stage.wait_for_stop()
-            if settle_s:
-                time.sleep(settle_s)
-            pos = self.stage.get_position()
-            sl = self._read_roi_slice(roi, frames_avg, bin_factor, discard_frames,
-                                      background=background)
-            if sl is None:
-                # Camera froze: the wedge has NOT moved, so wait for the stream to
-                # come back (same exposure + NUC restored on reconnect) and then
-                # re-acquire THIS position so the interferogram has no gap.
-                if not self._wait_for_stream(should_abort, status_cb):
+        # Single-frame acquisition: camera into software-trigger mode for the
+        # whole sweep, always restored to free-running afterwards (live view).
+        if self.snap_mode is not None:
+            self.snap_mode(True)
+        try:
+            for i, target in enumerate(targets):
+                if should_abort is not None and should_abort():
                     break
+                self.stage.move_to(float(target))
+                self.stage.wait_for_stop()
                 if settle_s:
                     time.sleep(settle_s)
                 pos = self.stage.get_position()
-                sl = self._read_roi_slice(roi, frames_avg, bin_factor, discard_frames,
+
+                # --- Single-frame acquisition (active) ---------------------------
+                sl = self._snap_roi_slice(roi, frames_avg, bin_factor,
                                           background=background)
                 if sl is None:
-                    continue
-            positions.append(pos)
-            cube.append(sl)
-            if progress:
-                progress(len(cube), int(n_steps), pos, float(np.mean(sl)))
+                    if status_cb:
+                        status_cb("camera delivered no frame (snap failed) -- "
+                                  "stopping scan")
+                    break
+
+                # --- Previous free-running acquisition (kept for reference) ------
+                # To go back: comment out the single-frame block above, uncomment
+                # this block, and remove the snap_mode(True)/(False) calls around
+                # the loop so the camera keeps free-running.
+                # sl = self._read_roi_slice(roi, frames_avg, bin_factor, discard_frames,
+                #                           background=background)
+                # if sl is None:
+                #     # Camera froze: the wedge has NOT moved, so wait for the stream to
+                #     # come back (same exposure + NUC restored on reconnect) and then
+                #     # re-acquire THIS position so the interferogram has no gap.
+                #     if not self._wait_for_stream(should_abort, status_cb):
+                #         break
+                #     if settle_s:
+                #         time.sleep(settle_s)
+                #     pos = self.stage.get_position()
+                #     sl = self._read_roi_slice(roi, frames_avg, bin_factor, discard_frames,
+                #                               background=background)
+                #     if sl is None:
+                #         continue
+
+                positions.append(pos)
+                cube.append(sl)
+                if progress:
+                    progress(len(cube), int(n_steps), pos, float(np.mean(sl)))
+        finally:
+            if self.snap_mode is not None:
+                self.snap_mode(False)
         self.cube_positions = np.asarray(positions)
         self.datacube = np.asarray(cube) if cube else None
         return self.cube_positions, self.datacube

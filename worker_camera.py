@@ -206,14 +206,16 @@ def camera_worker(frame_queue: mp.Queue, control_queue: mp.Queue, camera_config:
                 if cmd_type == "snap_mode":
                     snap_mode = bool(command.get("value"))
                     if hasattr(camera, "set_snap_mode"):
-                        camera.set_snap_mode(snap_mode)
+                        camera.set_snap_mode(snap_mode,
+                                             int(command.get("frames", 1) or 1))
                     last_frame_time = time.time()
                     publish_status(frame_queue, camera.get_status())
                     continue
                 if cmd_type == "snap":
                     # One software-triggered frame, tagged with the request id so
                     # the scan knows it is THIS frame (not an older one in flight).
-                    frame = camera.snap() if hasattr(camera, "snap") else None
+                    frame = (camera.snap(bool(command.get("first", True)))
+                             if hasattr(camera, "snap") else None)
                     if frame is not None:
                         publish_frame(frame_queue, frame, shared_frame,
                                       snap_id=command.get("id"))

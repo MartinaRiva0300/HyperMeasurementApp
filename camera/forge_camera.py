@@ -62,6 +62,11 @@ class ForgeSwirCamera(CameraInterface):
         # Snap mode: software-triggered single frames (one TriggerSoftware -> one
         # image) instead of free-running. Remembered so a reconnect re-applies it.
         self._snap_mode = False
+        # Frames per scan point in snap mode. >1 -> ONE trigger per point fires a
+        # burst (TriggerSelector=FrameBurstStart, AcquisitionBurstFrameCount).
+        self._frames_per_point = 1
+        self._burst_count = 1      # frames each trigger actually produces
+        self._burst_left = 0       # frames of the current burst not yet read
         # True exposure range, read from the hardware on connect; defaults until then.
         self._exp_min_ms = EXP_MIN_MS
         self._exp_max_ms = EXP_MAX_MS
@@ -206,35 +211,71 @@ class ForgeSwirCamera(CameraInterface):
             return None
         return self._grab_averaged(self._grab_one)
 
-    def snap(self) -> np.ndarray | None:
-        """ONE new frame on demand (snap mode): fire TriggerSoftware, then read
-        the image it produced. The exposure starts AFTER the call, so the frame
-        is never one captured during a previous stage move. With software
-        averaging on, N triggered frames are averaged."""
+    def snap(self, first: bool = True) -> np.ndarray | None:
+        """ONE new frame on demand (snap mode). The exposure starts AFTER the
+        trigger, so the frame is never one captured during a previous stage move.
+
+        Burst (frames per point > 1): `first=True` marks the first frame of a scan
+        point -- it fires ONE TriggerSoftware, which makes the camera take the
+        whole burst back to back; the following calls (first=False) just read the
+        next frame of that burst. Leftover frames of an earlier, unfinished burst
+        are discarded before a new trigger, so frames of two positions never mix.
+        With software averaging on, each call averages that many burst frames."""
         if self._cam is None or not self.status.acquiring or not self._snap_mode:
             return None
         PySpin = self._spin
         # Wait at least the exposure + readout; the plain fetch timeout is too
         # short for long exposures.
         timeout_ms = int(self.status.exposure_ms) + self.fetch_timeout_ms
+        new_point = [bool(first)]
 
-        def trigger_and_grab():
+        def grab():
+            if new_point[0] or self._burst_left <= 0:
+                if self._burst_left > 0:          # unfinished burst -> discard
+                    self._drain_stream()
+                try:
+                    PySpin.CCommandPtr(self._nodemap.GetNode("TriggerSoftware")).Execute()
+                except Exception as e:  # noqa: BLE001
+                    logger.warning(f"[forge] TriggerSoftware failed: {e}")
+                    self._burst_left = 0
+                    return None
+                self._burst_left = self._burst_count
+                new_point[0] = False
+            self._burst_left -= 1
+            frame = self._grab_one(timeout_ms)
+            if frame is None:                      # lost frame: drop the burst
+                self._burst_left = 0
+                self._drain_stream()
+            return frame
+
+        return self._grab_averaged(grab, strict=True)
+
+    def _drain_stream(self) -> None:
+        """Discard every image still queued or in flight (rest of a burst), so
+        the next trigger's frames are the next ones read."""
+        wait_ms = int(self.status.exposure_ms) + 200
+        while True:
             try:
-                PySpin.CCommandPtr(self._nodemap.GetNode("TriggerSoftware")).Execute()
-            except Exception as e:  # noqa: BLE001
-                logger.warning(f"[forge] TriggerSoftware failed: {e}")
-                return None
-            return self._grab_one(timeout_ms)
+                image = self._cam.GetNextImage(wait_ms)
+            except Exception:  # noqa: BLE001  (timeout = nothing left)
+                break
+            try:
+                image.Release()
+            except Exception:  # noqa: BLE001
+                pass
+        self._burst_left = 0
 
-        return self._grab_averaged(trigger_and_grab)
-
-    def set_snap_mode(self, enabled: bool) -> None:
-        """True: software-triggered single frames (TriggerSelector=FrameStart,
-        TriggerSource=Software, TriggerMode=On, AcquisitionMode stays Continuous,
-        so acquisition is started ONCE and each TriggerSoftware gives one image).
-        False: back to free-running. Trigger nodes are changed with the stream
-        stopped; in snap mode the stream must be running to serve triggers."""
+    def set_snap_mode(self, enabled: bool, frames_per_point: int = 1) -> None:
+        """True: software-triggered acquisition (TriggerSource=Software,
+        TriggerMode=On, AcquisitionMode stays Continuous, so acquisition is
+        started ONCE). One trigger per scan point gives one frame
+        (TriggerSelector=FrameStart) or, when frames_per_point x software
+        averaging > 1, a burst of that many frames (TriggerSelector=
+        FrameBurstStart, AcquisitionBurstFrameCount). False: back to free-running.
+        Nodes are changed with the stream stopped; in snap mode the stream must be
+        running to serve triggers."""
         self._snap_mode = bool(enabled)
+        self._frames_per_point = max(1, int(frames_per_point))
         if self._cam is None:
             return
         was = self.status.acquiring
@@ -247,17 +288,43 @@ class ForgeSwirCamera(CameraInterface):
                 self.start_acquisition()
 
     def _apply_trigger_nodes(self, enabled: bool) -> bool:
-        """Set the trigger nodes for snap mode (enabled) or free-run. Selector and
-        source are only writable while TriggerMode is Off, so it is set last."""
-        self._set_enum("TriggerMode", "Off")
+        """Set the trigger and stream-buffer nodes for snap mode (enabled) or
+        free-run. Selector and source are only writable while TriggerMode is Off,
+        so TriggerMode=On is set last. Every trigger type is switched off first so
+        a burst trigger left on can't interfere with single-frame mode."""
+        self._burst_left = 0
+        for sel in ("FrameBurstStart", "FrameStart", "AcquisitionStart"):
+            if self._set_enum("TriggerSelector", sel):
+                self._set_enum("TriggerMode", "Off")
         if not enabled:
+            self._burst_count = 1
+            self._set_stream_buffers("NewestOnly")
             self.status.message = "Free-running"
             return True
-        ok = (self._set_enum("TriggerSelector", "FrameStart")
+
+        need = self._frames_per_point * max(1, self._average_count)
+        burst = 1
+        if need > 1 and self._set_enum("TriggerSelector", "FrameBurstStart"):
+            burst = self._set_int_node("AcquisitionBurstFrameCount", need) or 1
+        selector = "FrameBurstStart" if burst > 1 else "FrameStart"
+        ok = (self._set_enum("TriggerSelector", selector)
               and self._set_enum("TriggerSource", "Software")
               and self._set_enum("TriggerMode", "On"))
+        if not ok and selector == "FrameBurstStart":
+            # Burst not accepted -> fall back to one trigger per frame.
+            self._set_enum("TriggerMode", "Off")
+            burst, selector = 1, "FrameStart"
+            ok = (self._set_enum("TriggerSelector", selector)
+                  and self._set_enum("TriggerSource", "Software")
+                  and self._set_enum("TriggerMode", "On"))
+        self._burst_count = burst
+        # A burst arrives faster than the frames are handed on: queue them all
+        # (OldestFirst, enough buffers) instead of keeping only the newest.
+        self._set_stream_buffers("OldestFirst" if burst > 1 else "NewestOnly",
+                                 min_buffers=burst + 2)
         if ok:
-            self.status.message = "Snap mode (software trigger)"
+            self.status.message = ("Snap mode (software trigger" +
+                                   (f", burst of {burst})" if burst > 1 else ")"))
             logger.info(f"[forge] {self.status.message}")
         else:
             self._set_enum("TriggerMode", "Off")
@@ -265,9 +332,35 @@ class ForgeSwirCamera(CameraInterface):
             logger.warning(f"[forge] {self.status.message}")
         return ok
 
-    def _grab_averaged(self, grab) -> np.ndarray | None:
+    def _set_stream_buffers(self, handling: str, min_buffers: int = 0) -> None:
+        """Host-side stream buffers: handling mode (NewestOnly / OldestFirst) and,
+        if needed, at least `min_buffers` buffers. Best-effort (stream stopped)."""
+        PySpin = self._spin
+        try:
+            s_nm = self._cam.GetTLStreamNodeMap()
+            node = PySpin.CEnumerationPtr(s_nm.GetNode("StreamBufferHandlingMode"))
+            if PySpin.IsWritable(node):
+                item = node.GetEntryByName(handling)
+                if item is not None and PySpin.IsReadable(item):
+                    node.SetIntValue(item.GetValue())
+            if min_buffers:
+                cur = PySpin.CIntegerPtr(s_nm.GetNode("StreamBufferCountResult"))
+                if PySpin.IsReadable(cur) and int(cur.GetValue()) >= min_buffers:
+                    return
+                mode = PySpin.CEnumerationPtr(s_nm.GetNode("StreamBufferCountMode"))
+                manual = mode.GetEntryByName("Manual") if PySpin.IsWritable(mode) else None
+                if manual is not None:
+                    mode.SetIntValue(manual.GetValue())
+                    cnt = PySpin.CIntegerPtr(s_nm.GetNode("StreamBufferCountManual"))
+                    if PySpin.IsWritable(cnt):
+                        cnt.SetValue(int(np.clip(min_buffers, cnt.GetMin(), cnt.GetMax())))
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"[forge] stream buffer setup: {e}")
+
+    def _grab_averaged(self, grab, strict: bool = False) -> np.ndarray | None:
         """One frame from `grab()`, or the mean of `average_count` of them when
-        software averaging is on (Spinnaker has no on-camera averaging)."""
+        software averaging is on (Spinnaker has no on-camera averaging).
+        strict: any missing frame fails the whole average (snap/burst mode)."""
         n = max(1, self._average_count)
         if n == 1:
             frame = grab()
@@ -277,6 +370,8 @@ class ForgeSwirCamera(CameraInterface):
             for _ in range(n):
                 f = grab()
                 if f is None:
+                    if strict:
+                        return None
                     continue
                 acc = f.astype(np.float32) if acc is None else acc + f
                 got += 1

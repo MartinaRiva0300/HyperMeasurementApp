@@ -86,13 +86,15 @@ class CameraInterface(ABC):
     def reset_roi(self) -> None:
         """Restore full-frame readout (offset 0, maximum Width/Height)."""
 
-    def set_snap_mode(self, enabled: bool) -> None:
-        """Switch between free-running streaming (False) and on-demand single
-        frames (True, see snap). Default: no-op (camera keeps free-running)."""
+    def set_snap_mode(self, enabled: bool, frames_per_point: int = 1) -> None:
+        """Switch between free-running streaming (False) and on-demand frames
+        (True, see snap); `frames_per_point` frames are taken per scan point (one
+        trigger -> burst where supported). Default: no-op (keeps free-running)."""
 
-    def snap(self) -> np.ndarray | None:
-        """Acquire ONE new frame on demand (snap mode). Default: the next
-        streamed frame, for backends without a software trigger."""
+    def snap(self, first: bool = True) -> np.ndarray | None:
+        """Acquire ONE new frame on demand (snap mode); `first` marks the first
+        frame of a scan point. Default: the next streamed frame, for backends
+        without a software trigger."""
         return self.get_frame()
 
     @abstractmethod

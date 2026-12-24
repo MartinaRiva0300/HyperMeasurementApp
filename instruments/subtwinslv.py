@@ -42,13 +42,15 @@ class TwinsScanner:
     def __init__(self, stage, frame_source: FrameSource,
                  calibration_file: Optional[str] = None,
                  snap: Optional[FrameSource] = None,
-                 snap_mode: Optional[Callable[[bool], None]] = None) -> None:
+                 snap_mode: Optional[Callable[..., None]] = None) -> None:
         self.stage = stage
         self.frame_source = frame_source   # latest streamed frame (free-running)
-        # Single-frame acquisition: snap() returns ONE new frame exposed after the
-        # call (software trigger); snap_mode(bool) switches the camera into/out of
-        # that mode. Without a snap callable, the latest streamed frame is used.
-        self.snap = snap if snap is not None else frame_source
+        # Single-frame acquisition: snap(first) returns ONE new frame exposed after
+        # the trigger (first=True starts a scan point: one trigger, a burst when
+        # several frames are averaged); snap_mode(bool, frames_per_point) switches
+        # the camera into/out of that mode. Without a snap callable, the latest
+        # streamed frame is used.
+        self.snap = snap if snap is not None else (lambda first=True: frame_source())
         self.snap_mode = snap_mode
         self.processor = SpectrumProcessor(calibration_file)
         self.positions = None
@@ -101,25 +103,27 @@ class TwinsScanner:
 
     def _snap_roi_slice(self, roi: Roi, frames_avg: int, bin_factor: int = 1,
                         background=None, retries: int = 2):
-        """Average `frames_avg` single frames, each acquired ON DEMAND with snap()
-        at the current wedge position. The exposure of a snapped frame starts after
-        the request, i.e. after the stage has stopped and settled, so no frame has
-        to be discarded. A failed snap is retried `retries` times; returns None if
-        the camera still delivers nothing."""
-        acc = None
-        count = 0
-        for _ in range(max(1, frames_avg)):
-            frame = None
-            for _ in range(1 + max(0, retries)):
-                frame = self.snap()
-                if frame is not None:
+        """Average `frames_avg` frames acquired ON DEMAND at the current wedge
+        position: snap(first=True) fires ONE trigger for the point (the camera
+        then takes all `frames_avg` frames as a burst), snap(first=False) reads
+        the rest of that burst. Exposures start after the trigger, i.e. after the
+        stage has stopped and settled, so no frame has to be discarded. If any
+        frame is missing, the whole point is re-acquired with a new trigger (up
+        to `retries` times), so frames of a failed burst are never mixed in;
+        returns None if the camera still delivers nothing."""
+        n = max(1, frames_avg)
+        for _ in range(1 + max(0, retries)):
+            acc = None
+            for k in range(n):
+                frame = self.snap(k == 0)
+                if frame is None:
+                    acc = None
                     break
-            if frame is None:
-                return None
-            sl = self._process_frame(frame, roi, bin_factor, background)
-            acc = sl.copy() if acc is None else acc + sl
-            count += 1
-        return acc / count
+                sl = self._process_frame(frame, roi, bin_factor, background)
+                acc = sl.copy() if acc is None else acc + sl
+            else:
+                return acc / n
+        return None
 
     def _wait_for_stream(self, should_abort=None, status_cb=None,
                          timeout_s: float = 60.0, need: int = 5,
@@ -180,7 +184,7 @@ class TwinsScanner:
         # Single-frame acquisition: camera into software-trigger mode for the
         # whole sweep, always restored to free-running afterwards (live view).
         if self.snap_mode is not None:
-            self.snap_mode(True)
+            self.snap_mode(True, max(1, int(frames_avg)))   # burst of frames_avg
         try:
             for i, target in enumerate(targets):
                 if should_abort is not None and should_abort():

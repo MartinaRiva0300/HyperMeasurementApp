@@ -920,14 +920,18 @@ class MainWindow(QMainWindow):
                 self._snap_result = (snap_id, frame)
             self._apply_frame(frame)
 
-    def set_snap_mode(self, enabled: bool) -> None:
-        """Camera to single-frame (software trigger) mode for a scan, or back to
-        free-running. Queued in order, so it takes effect before later snaps."""
-        self.control_queue.put({"type": "snap_mode", "value": bool(enabled)})
+    def set_snap_mode(self, enabled: bool, frames_per_point: int = 1) -> None:
+        """Camera to software-trigger mode for a scan (one trigger per point;
+        frames_per_point > 1 -> one burst per point), or back to free-running.
+        Queued in order, so it takes effect before later snaps."""
+        self.control_queue.put({"type": "snap_mode", "value": bool(enabled),
+                                "frames": max(1, int(frames_per_point))})
 
-    def snap_frame(self, timeout_s: float | None = None):
+    def snap_frame(self, first: bool = True, timeout_s: float | None = None):
         """Acquire ONE new frame on demand and return it (None on failure or
-        timeout). Called from the scan thread: sends a "snap" request to the
+        timeout). `first` marks the first frame of a scan point (fires the
+        trigger; later frames of the point come from the same burst). Called
+        from the scan thread: sends a "snap" request to the
         camera worker and waits for the frame tagged with the same id, so a frame
         that was already in flight can never be taken for it."""
         self._snap_counter += 1
@@ -937,7 +941,7 @@ class MainWindow(QMainWindow):
             exp_s = float(s.get("exposure_ms") or 0.0) / 1000.0
             avg = max(1, int(s.get("average_count") or 1))
             timeout_s = 3.0 + 2.0 * exp_s * avg
-        self.control_queue.put({"type": "snap", "id": sid})
+        self.control_queue.put({"type": "snap", "id": sid, "first": bool(first)})
         deadline = time.time() + timeout_s
         while time.time() < deadline:
             res = self._snap_result

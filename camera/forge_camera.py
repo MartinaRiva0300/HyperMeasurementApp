@@ -141,7 +141,9 @@ class ForgeSwirCamera(CameraInterface):
         self.refresh_temperatures()
         self.status.message = (
             f"Forge SWIR connected ({self.status.width}x{self.status.height}, "
-            f"{self.status.startup_profile})")
+            f"{self.status.startup_profile}, factory defect correction "
+            f"{'ON' if self.status.defect_correction else 'OFF'}"
+            f"{'/' + self.status.defect_correction_mode if self.status.defect_correction_mode else ''})")
         logger.info(self.status.message)
         return self.get_status()
 
@@ -662,6 +664,8 @@ class ForgeSwirCamera(CameraInterface):
         self._refresh_frame_rate()   # RESULTING (achievable) rate, read-only
         self.status.reverse_x = read_bool("ReverseX")
         self.status.reverse_y = read_bool("ReverseY")
+        self.status.defect_correction = read_bool("DefectCorrectStaticEnable")
+        self.status.defect_correction_mode = enum_sym("DefectCorrectionMode")
         self.status.exposure_auto = enum_sym("ExposureAuto")
         self.status.gain_auto = enum_sym("GainAuto")
         self._refresh_gain()
@@ -881,6 +885,16 @@ class ForgeSwirCamera(CameraInterface):
         self._set_enum("ExposureAuto", "Off")
         self._set_enum("ExposureMode", "Timed")
         self._set_enum("GainAuto", "Off")
+
+        # Factory defective-pixel table: always on, each listed pixel replaced by
+        # the average of its neighbours (on board, before transmission).
+        try:
+            node = PySpin.CBooleanPtr(nm.GetNode("DefectCorrectStaticEnable"))
+            if PySpin.IsWritable(node):
+                node.SetValue(True)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[forge] DefectCorrectStaticEnable not set: {e}")
+        self._set_enum("DefectCorrectionMode", "Average")
 
         # No manual frame-rate cap: the camera free-runs at the RESULTING rate
         # allowed by exposure/ROI/binning/bandwidth (the UI shows that value,

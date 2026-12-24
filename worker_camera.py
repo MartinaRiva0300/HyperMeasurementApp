@@ -42,6 +42,8 @@ def publish_status(frame_queue: mp.Queue, status: CameraStatus) -> None:
             "pixel_format": status.pixel_format,
             "adc_bit_depth": status.adc_bit_depth,
             "pixel_max": status.pixel_max,
+            "defect_correction": status.defect_correction,
+            "defect_correction_mode": status.defect_correction_mode,
             "frame_rate_hz": status.frame_rate_hz,
             "reverse_x": status.reverse_x,
             "reverse_y": status.reverse_y,

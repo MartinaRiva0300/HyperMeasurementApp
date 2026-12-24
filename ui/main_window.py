@@ -57,8 +57,13 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("SWIR Hyperspectral Acquisition")
         self.resize(1280, 820)
 
-        self.background_frame = None
+        self.background_frame = None     # background used for subtraction
+        self._background_raw = None      # as captured (before hot-pixel fix)
         self.use_bg_subtraction = False
+        # Extra hot pixels found in the background (on top of the camera's
+        # factory defect table), corrected in every frame when enabled.
+        self.use_hot_correction = False
+        self._hot_corrector = None
         self._bg_capture_remaining = 0   # frames left to average into background
         self._bg_accum = None            # accumulator during capture
         self.bg_average_frames = 16      # frames averaged for a background
@@ -462,6 +467,34 @@ class MainWindow(QMainWindow):
         self.bg_checkbox.toggled.connect(self.on_bg_toggled)
         layout.addWidget(self.bg_checkbox)
 
+        # Extra hot pixels from the captured background (the camera's factory
+        # defect table is always corrected on board; this adds the ones still
+        # visible). Hot = above the local 5x5 median by > k robust sigma.
+        hot_row = QHBoxLayout()
+        self.hot_checkbox = QCheckBox("Use background for hot pixel correction")
+        self.hot_checkbox.setToolTip(
+            "Find additional hot pixels in the captured background (pixels far above "
+            "their 5x5 neighbourhood median) and replace them in every frame with the "
+            "mean of their neighbours. The camera's factory defect map is always "
+            "corrected on board; this adds to it.")
+        self.hot_checkbox.toggled.connect(self.on_hot_toggled)
+        self.hot_k_spin = QDoubleSpinBox()
+        self.hot_k_spin.setDecimals(1)
+        self.hot_k_spin.setRange(2.0, 100.0)
+        self.hot_k_spin.setSingleStep(0.5)
+        self.hot_k_spin.setValue(6.0)
+        self.hot_k_spin.setPrefix("> ")
+        self.hot_k_spin.setSuffix(" σ")
+        self.hot_k_spin.setKeyboardTracking(False)
+        self.hot_k_spin.setToolTip("Detection threshold: residual above the local "
+                                   "median, in robust standard deviations.")
+        self.hot_k_spin.valueChanged.connect(self.on_hot_k_changed)
+        hot_row.addWidget(self.hot_checkbox)
+        hot_row.addWidget(self.hot_k_spin)
+        layout.addLayout(hot_row)
+        self.hot_status_label = QLabel("Extra hot pixels: off")
+        layout.addWidget(self.hot_status_label)
+
         self.bg_status_label = QLabel("Background: none")
         layout.addWidget(self.bg_status_label)
 
@@ -699,10 +732,52 @@ class MainWindow(QMainWindow):
             self.bg_status_label.setText("Background: none — click 'Capture background'")
 
     def clear_background(self, *_args) -> None:
-        self.background_frame = None
+        self._set_background(None)
         self._bg_accum = None
         self._bg_capture_remaining = 0
         self.bg_status_label.setText("Background: none")
+
+    def _set_background(self, raw) -> None:
+        """New background as captured (None = none). The hot-pixel map is
+        rebuilt from it and the subtraction background gets the same fix."""
+        self._background_raw = raw
+        self._update_hot_pixels()
+
+    def on_hot_toggled(self, checked: bool) -> None:
+        self.use_hot_correction = checked
+        self._update_hot_pixels()
+
+    def on_hot_k_changed(self, *_args) -> None:
+        if self.use_hot_correction:
+            self._update_hot_pixels()
+
+    def _update_hot_pixels(self) -> None:
+        """(Re)build the extra hot-pixel map from the raw background and set the
+        background used for subtraction (corrected the same way as the frames,
+        so a fixed pixel minus the background is not left as a hole)."""
+        raw = self._background_raw
+        self._hot_corrector = None
+        if raw is None or not self.use_hot_correction:
+            self.background_frame = raw
+            self.hot_status_label.setText(
+                "Extra hot pixels: capture a background first"
+                if self.use_hot_correction else "Extra hot pixels: off")
+            return
+        from instruments.hot_pixels import HotPixelCorrector, find_hot_pixels
+        k = float(self.hot_k_spin.value())
+        self._hot_corrector = HotPixelCorrector(find_hot_pixels(raw, k))
+        self.background_frame = self._hot_corrector.apply(raw)
+        n = self._hot_corrector.count
+        self.hot_status_label.setText(
+            f"Extra hot pixels: {n} corrected (> {k:g} σ), plus factory map")
+
+    def _hot_correct(self, frame):
+        """Frame with the extra hot pixels replaced (unchanged if off, or if the
+        frame geometry no longer matches the background)."""
+        corrector = self._hot_corrector
+        if corrector is None or frame is None:
+            return frame
+        return corrector.apply(frame)
 
     def on_auto_scale_toggled(self, checked: bool) -> None:
         self.auto_scale_display = checked
@@ -813,7 +888,7 @@ class MainWindow(QMainWindow):
                                 "col0": c0, "col1": c1})
         self._hw_roi_active = True
         # Geometry changed: an old full-frame background no longer matches.
-        self.background_frame = None
+        self._set_background(None)
         # The box is meaningless on the cropped view; hide it until Full frame.
         self.roi_checkbox.setChecked(False)
         self._update_roi_label()
@@ -822,7 +897,7 @@ class MainWindow(QMainWindow):
         """Restore full-frame readout on the camera."""
         self.control_queue.put({"type": "reset_roi"})
         self._hw_roi_active = False
-        self.background_frame = None
+        self._set_background(None)
         self._update_roi_label()
 
     def get_roi_bounds(self):
@@ -938,12 +1013,14 @@ class MainWindow(QMainWindow):
             if len(frame_shape) == 2 and frame_shape[0] > 0 and frame_shape[1] > 0:
                 frame = self.shared_frame[: frame_shape[0], : frame_shape[1]].copy()
         if frame is not None:
+            raw = frame
+            frame = self._hot_correct(frame)   # extra hot pixels (if enabled)
             snap_id = latest_frame_packet.get("snap_id")
             if snap_id is not None:
                 # Hand the snapped frame to the waiting scan thread BEFORE the
                 # (slower) display update.
                 self._snap_result = (snap_id, frame)
-            self._apply_frame(frame)
+            self._apply_frame(frame, raw)
 
     def set_snap_mode(self, enabled: bool, frames_per_point: int = 1) -> None:
         """Camera to software-trigger mode for a scan (one trigger per point;
@@ -990,6 +1067,15 @@ class MainWindow(QMainWindow):
             "pixel_format": s.get("pixel_format"),
             "adc_bit_depth": s.get("adc_bit_depth"),
             "pixel_max_counts": s.get("pixel_max"),
+            "factory_defect_correction": s.get("defect_correction"),
+            "defect_correction_mode": s.get("defect_correction_mode"),
+            "extra_hot_pixel_correction": self._hot_corrector is not None,
+            "extra_hot_pixel_threshold_sigma": (float(self.hot_k_spin.value())
+                                                if self._hot_corrector is not None else None),
+            "extra_hot_pixel_count": (self._hot_corrector.count
+                                      if self._hot_corrector is not None else 0),
+            "extra_hot_pixel_rc": (self._hot_corrector.coordinates().tolist()
+                                   if self._hot_corrector is not None else []),
             "frame_rate_hz": s.get("frame_rate_hz"),
             "reverse_x": s.get("reverse_x"),
             "reverse_y": s.get("reverse_y"),
@@ -1070,24 +1156,27 @@ class MainWindow(QMainWindow):
         acquisition = "acquiring" if status.get("acquiring") else "idle"
         self.status_label.setText(f"Camera is {state}, {acquisition}. {status.get('message', '')}")
 
-    def _apply_frame(self, frame: np.ndarray) -> None:
+    def _apply_frame(self, frame: np.ndarray, raw: np.ndarray | None = None) -> None:
         self.latest_frame = frame
 
         # Background capture: average N incoming frames into background_frame.
+        # Uses the UNcorrected frames, so pixels already in the hot-pixel map
+        # are found again (and the map does not shrink) on the next capture.
         if self._bg_capture_remaining > 0:
-            f32 = frame.astype(np.float32)
+            f32 = (raw if raw is not None else frame).astype(np.float32)
             self._bg_accum = f32 if self._bg_accum is None else self._bg_accum + f32
             self._bg_capture_remaining -= 1
             if self._bg_capture_remaining == 0:
                 n = max(1, int(self.bg_average_frames))
-                self.background_frame = self._bg_accum / n
+                self._set_background(self._bg_accum / n)
                 self._bg_accum = None
                 self.bg_status_label.setText(f"Background: captured (avg {n})")
             else:
                 self.bg_status_label.setText(
                     f"Background: capturing ({self._bg_capture_remaining})...")
 
-        subtracting = self.use_bg_subtraction and self.background_frame is not None
+        subtracting = (self.use_bg_subtraction and self.background_frame is not None
+                       and self.background_frame.shape == frame.shape)
         if subtracting:
             display_frame = frame.astype(np.float32) - self.background_frame
         else:

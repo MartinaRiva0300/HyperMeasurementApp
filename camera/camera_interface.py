@@ -36,6 +36,8 @@ class CameraStatus:
     adc_bit_depth: str = ""              # e.g. "Bit12"
     pixel_max: int = 65535               # largest count a pixel can reach with the
                                          # current PixelFormat + AdcBitDepth
+    defect_correction: bool = False      # factory defect table on (DefectCorrectStaticEnable)
+    defect_correction_mode: str = ""     # DefectCorrectionMode (Average/Highlight/Zero)
     frame_rate_hz: float = float("nan")  # AcquisitionFrameRate
     reverse_x: bool = False              # camera horizontal mirror
     reverse_y: bool = False              # camera vertical mirror

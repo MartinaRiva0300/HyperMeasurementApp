@@ -1,19 +1,36 @@
 """
 calibration.py -- shared TWINS / Gemini calibration loaders.
-Two tab-separated 2-row files live
-under ``Twins/calibration/``:
 
-    parameters_cal.txt   Spectral calibration: row0 = wavelength (µm),
-                         row1 = reciprocal (stage pseudo-frequency). Maps the
-                         stage-Fourier frequencies onto real wavelengths.
+Calibration files under ``Twins/calibration/`` and the UNITS of their data
+(also in CALIBRATION_UNITS below):
 
-    parameters_int.txt   Motor-nonlinearity reference: row0 = nominal stage
-                         position (mm), row1 = interferogram of a known source.
-                         Lets us recover the *real* position axis (analytic-
-                         signal phase trick) and remove the wedge motor's
-                         reproducible nonlinearity from every scan.
+    parameters_cal.txt   Spectral calibration. Tab-separated, 2 rows x N columns
+                         (currently N = 10000), one column per calibration point:
+        row 0  wavelength                      [µm]    (0.2 .. 3.5)
+        row 1  stage pseudo-frequency          [1/mm]  (167.5 .. 3.33)
+               = interference fringes per mm of WEDGE TRAVEL (the frequency
+               axis of a Fourier transform over stage positions in mm) at that
+               wavelength. Maps the stage-Fourier frequencies onto real
+               wavelengths; e.g. max_step_um() and estimate_resolution() rely
+               on it being 1/mm.
 
-Both files are cached at module load (opened at most once per process). Paths
+    parameters_int.txt   Motor-nonlinearity reference. Tab-separated, 2 rows:
+        row 0  nominal stage position          [mm]
+        row 1  interferogram of a known source [arbitrary units, e.g. counts]
+               only its PHASE is used (analytic-signal trick), so its scale
+               does not matter.
+        Lets us recover the *real* position axis and remove the wedge motor's
+        reproducible nonlinearity from every scan. calibrate_position_axis()
+        takes and returns positions in mm.
+
+    calibration.mat      MATLAB file, NOT read by this Python code (kept for the
+                         MATLAB analysis). Same 10000-point grid as
+                         parameters_cal.txt:
+        f_0       wavelength                   [mm]    (0.0002 .. 0.0035)
+                  -- despite the name, f_0 = parameters_cal row 0 / 1000.
+        fr_real0  optical frequency c/λ        [THz]   (1499 .. 85.65)
+
+Both text files are cached at module load (opened at most once per process). Paths
 are resolved relative to this package (``Twins/calibration``) first,
 then the current working directory -- so it works no matter where Python is
 launched from.
@@ -24,6 +41,16 @@ import sys
 from pathlib import Path
 
 import numpy as np
+
+# Units of every quantity in the calibration files (see the module docstring).
+CALIBRATION_UNITS = {
+    "parameters_cal.txt": {"row0_wavelength": "um",
+                           "row1_stage_pseudo_frequency": "1/mm"},
+    "parameters_int.txt": {"row0_nominal_stage_position": "mm",
+                           "row1_reference_interferogram": "a.u."},
+    "calibration.mat":    {"f_0_wavelength": "mm",
+                           "fr_real0_optical_frequency": "THz"},
+}
 
 # This file is instruments/calibration.py -> package root is the app root.
 _PKG_ROOT = Path(__file__).resolve().parent.parent
@@ -62,7 +89,8 @@ def _read_two_row_file(path: Path):
 
 
 def get_spectral_calibration():
-    """Return (wavelength_cal_um, reciprocal_cal) or (None, None)."""
+    """Return (wavelength_cal [µm], reciprocal_cal [1/mm, stage
+    pseudo-frequency]) from parameters_cal.txt, or (None, None)."""
     global _spectral_cache, _spectral_path
     if _spectral_cache is not None:
         return _spectral_cache
@@ -83,7 +111,8 @@ def get_spectral_calibration():
 
 
 def get_position_calibration():
-    """Return (position_ref_mm, amplitude_ref) or (None, None).
+    """Return (position_ref [mm], amplitude_ref [a.u.]) from
+    parameters_int.txt, or (None, None).
 
     The nominal-stage positions and the reference-source interferogram used by
     calibrate_position_axis().
@@ -146,7 +175,8 @@ def get_real_position_axis(reference) -> np.ndarray:
 
 
 def calibrate_position_axis(position_axis) -> np.ndarray:
-    """Apply motor-nonlinearity correction to a nominal stage axis.
+    """Apply motor-nonlinearity correction to a nominal stage axis [mm];
+    returns the corrected axis [mm].
 
     Interpolates the stored reference IFG onto the user's (oversampled) axis,
     runs get_real_position_axis to extract the corrected axis, then downsamples

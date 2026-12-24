@@ -145,6 +145,68 @@ cube is a **real float32 stack** — the `n_freq` real slices followed by the
 scan/spectrum settings are recorded once, in the temporal file's
 `/measurement/hyper/settings`.
 
+## Delay-axis correction (motor nonlinearity)
+
+The wedge stage does not move perfectly linearly: the nominal positions it
+reports are slightly off from the real delay, in a way that repeats from scan to
+scan. The app removes this error using a reference interferogram of a
+monochromatic source, recorded once and stored in
+**`Twins/calibration/parameters_int.txt`**.
+
+**File format** — tab-separated text, two rows, no header:
+
+| Row | Content | Unit |
+|---|---|---|
+| 1 | nominal stage position (absolute motor coordinates) | mm |
+| 2 | reference interferogram (only its phase is used) | any |
+
+**Procedure** (`calibrate_position_axis` in `instruments/calibration.py`):
+
+1. Interpolate the reference interferogram (cubic spline) onto the scan's
+   position range, oversampled if the scan step is coarser than the reference
+   step.
+2. Compute its phase: FFT → keep one side of the spectrum → inverse FFT →
+   unwrapped phase.
+3. The phase of a monochromatic source grows exactly linearly with the real
+   delay, so the normalised phase (0 → 1) is the real position axis. Rescale it
+   onto the scan's first and last positions.
+4. Downsample back to the scan's points.
+
+The corrected axis keeps the same first and last positions as the scan; only
+the spacing of the points in between changes.
+
+**Where it is applied:** automatically, before every Fourier transform — the
+Measure tab (`compute_hyperspectral`) and the TWINS Scan tab
+(`SpectrumProcessor`). Both the raw and the corrected axes are saved, and the
+metadata records `motor_calibration_applied`, `motor_calibration_file` and the
+largest correction (`motor_calibration_max_dev_um`).
+
+**Notes**
+- If the file is missing, the raw axis is used, a warning is printed, and
+  `motor_calibration_applied = False` is saved.
+- The reference must cover the whole scan range; outside it the reference is
+  held at its end values and the correction is not reliable there.
+- The file is read once: restart the app after replacing it.
+
+### `delayCorrection.mat` — for MATLAB only
+
+`Twins/calibration/delayCorrection.mat` holds the same motor correction in the
+form used by the MATLAB analysis codes. **The acquisition software does not
+read it.**
+
+| Variable | Content | Unit |
+|---|---|---|
+| `t_axis` | raw motor positions | µm |
+| `t_delayCorrection` | motor position correction for each raw position | µm |
+
+> ⚠️ **Do not apply it twice.** When `parameters_int.txt` is loaded in the
+> acquisition software, the position axis saved in `_hyp.h5`
+> (`position_mm`, attr `axis = "calibrated"`) is **already corrected**.
+> Applying `delayCorrection.mat` to it in MATLAB would correct it a second
+> time and give a wrong axis. Check `motor_calibration_applied` in the
+> metadata (or the `axis` attribute): use `delayCorrection.mat` only when it
+> is `False` / `"raw_measured"`, or on the raw axis `position_mm_raw`.
+
 ## Layout
 
 ```
@@ -168,6 +230,7 @@ instruments/          drivers + shared DSP
   h5_writer.py          HDF5 helpers (_require_h5py, _set_attrs)
   calibration.py dsp.py analysis.py   shared processing
 Twins/calibration/      parameters_{cal,int}.txt  spectral + motor calibration
+                        delayCorrection.mat       motor correction for MATLAB (not read by the app)
 selftest_acquisition.py  headless mock-camera + simulated-stage acquisition test
 dump_h5_layout.py     print the exact HDF5 layout a measurement produces
 docs/                 ACQUISITION_APP.md (architecture)

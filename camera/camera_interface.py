@@ -34,6 +34,8 @@ class CameraStatus:
     offset_y: int = 0                    # ROI OffsetY on the sensor (camera units)
     pixel_format: str = ""               # e.g. "Mono16"
     adc_bit_depth: str = ""              # e.g. "Bit12"
+    pixel_max: int = 65535               # largest count a pixel can reach with the
+                                         # current PixelFormat + AdcBitDepth
     frame_rate_hz: float = float("nan")  # AcquisitionFrameRate
     reverse_x: bool = False              # camera horizontal mirror
     reverse_y: bool = False              # camera vertical mirror

@@ -658,12 +658,43 @@ class ForgeSwirCamera(CameraInterface):
 
         self.status.pixel_format = enum_sym("PixelFormat")
         self.status.adc_bit_depth = enum_sym("AdcBitDepth")
+        self.status.pixel_max = self._effective_pixel_max()
         self._refresh_frame_rate()   # RESULTING (achievable) rate, read-only
         self.status.reverse_x = read_bool("ReverseX")
         self.status.reverse_y = read_bool("ReverseY")
         self.status.exposure_auto = enum_sym("ExposureAuto")
         self.status.gain_auto = enum_sym("GainAuto")
         self._refresh_gain()
+
+    def _effective_pixel_max(self) -> int:
+        """Largest count a pixel can take with the current PixelFormat and
+        AdcBitDepth. Per the Forge manual, image data is LEFT-ALIGNED: the ADC
+        bits fill the top of the pixel container and the low bits are zero (or,
+        if the format has fewer bits than the ADC, the low ADC bits are dropped).
+        E.g. Mono16 + Bit10 -> 0xFFC0 = 65472, Mono16 + Bit12 -> 65520,
+        Mono8 -> 255. Falls back to the camera's PixelDynamicRangeMax for an
+        unrecognised format."""
+        fmt = self.status.pixel_format or ""
+        container = (16 if "16" in fmt else 12 if "12" in fmt
+                     else 8 if fmt.endswith("8") else 0)
+        try:
+            adc = int(str(self.status.adc_bit_depth).replace("Bit", ""))
+        except ValueError:
+            adc = container
+        node_max = None
+        try:
+            node = self._spin.CIntegerPtr(self._nodemap.GetNode("PixelDynamicRangeMax"))
+            if self._spin.IsReadable(node):
+                node_max = int(node.GetValue())
+        except Exception:  # noqa: BLE001
+            pass
+        if not container:
+            return node_max or 65535
+        bits = max(1, min(adc or container, container))
+        value = ((1 << bits) - 1) << (container - bits)
+        logger.debug(f"[forge] pixel max {value} ({fmt}, {bits}-bit left-aligned); "
+                     f"PixelDynamicRangeMax node = {node_max}")
+        return value
 
     def reset_roi(self) -> None:
         """Full-frame readout: offsets 0, Width/Height at maximum."""

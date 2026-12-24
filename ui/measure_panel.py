@@ -682,6 +682,17 @@ class MeasurePanel(QWidget):
         if sd:
             self.edit_save_dir.setText(str(sd))
 
+    def set_saturation_max(self, pixel_max: int) -> None:
+        """Saturation level = the camera's maximum count for the current
+        PixelFormat + AdcBitDepth (e.g. 65472 for Mono16/10-bit, data being
+        left-aligned). Called by the main window whenever that maximum changes;
+        the box is also limited to it."""
+        pmax = int(pixel_max)
+        if pmax <= 0:
+            return
+        self.spin_sat.setRange(1, pmax)
+        self.spin_sat.setValue(pmax)
+
     def _save_settings(self, *args) -> None:
         for key, (widget, _cast) in self._persisted_spins().items():
             self._settings.setValue(key, widget.value())

@@ -68,6 +68,7 @@ class MainWindow(QMainWindow):
         self._snap_counter = 0
         self._snap_result = None
         self.latest_status = {}        # most recent camera status (for metadata)
+        self._pixel_max = None         # camera's max count (format + ADC depth)
         self.last_display_frame = None
         self._display_levels = (0.0, 16383.0)
         self.profile_pixel = None  # (row, col) for X/Y profiles; None = center
@@ -716,6 +717,30 @@ class MainWindow(QMainWindow):
     def on_display_range_changed(self, *_args) -> None:
         self._refresh_color_levels()
 
+    def _apply_pixel_max(self, pixel_max) -> None:
+        """Fit the fixed colorbar range to the camera's maximum count (from
+        PixelFormat + AdcBitDepth): the Min/Max boxes are limited to it and, each
+        time it CHANGES (connect, new ADC depth or format), the range is reset to
+        0 .. max. A Max typed by the user is kept until the camera max changes."""
+        try:
+            pmax = int(pixel_max)
+        except (TypeError, ValueError):
+            return
+        if pmax <= 0 or pmax == self._pixel_max:
+            return
+        self._pixel_max = pmax
+        for spin, lo, value in ((self.display_min_spin, -pmax, 0),
+                                (self.display_max_spin, 1, pmax)):
+            spin.blockSignals(True)
+            spin.setRange(lo, pmax)
+            spin.setValue(value)
+            spin.blockSignals(False)
+        self._refresh_color_levels()
+        # The Measure tab's saturation threshold follows the same maximum.
+        panel = getattr(self, "measure_panel", None)
+        if panel is not None:
+            panel.set_saturation_max(pmax)
+
     def _refresh_color_levels(self) -> None:
         """Apply the fixed colorbar range immediately (auto updates per frame)."""
         if self.auto_scale_display:
@@ -964,6 +989,7 @@ class MainWindow(QMainWindow):
             "binning": s.get("binning"),
             "pixel_format": s.get("pixel_format"),
             "adc_bit_depth": s.get("adc_bit_depth"),
+            "pixel_max_counts": s.get("pixel_max"),
             "frame_rate_hz": s.get("frame_rate_hz"),
             "reverse_x": s.get("reverse_x"),
             "reverse_y": s.get("reverse_y"),
@@ -1016,6 +1042,24 @@ class MainWindow(QMainWindow):
         # the one actually applied -- without re-triggering a set_binning command.
         self._apply_binning_options(status.get("binning_options"),
                                     int(status.get("binning", 1) or 1))
+
+        # Show the camera's ACTUAL GenICam options (not the combos' defaults),
+        # without sending them back to the camera.
+        for node, key in (("ExposureAuto", "exposure_auto"),
+                          ("PixelFormat", "pixel_format"),
+                          ("AdcBitDepth", "adc_bit_depth")):
+            value = status.get(key)
+            cb = self.opt_combos.get(node)
+            if not value or cb is None or cb.currentText() == value:
+                continue
+            cb.blockSignals(True)
+            if cb.findText(value) < 0:
+                cb.addItem(value)
+            cb.setCurrentText(value)
+            cb.blockSignals(False)
+
+        # Colorbar range follows the camera's real maximum count.
+        self._apply_pixel_max(status.get("pixel_max"))
 
         # Board/FPGA temperature (°C). NaN -> "--".
         board = float(status.get("board_temp_c", float("nan")))

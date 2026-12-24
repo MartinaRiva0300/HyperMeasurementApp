@@ -32,8 +32,9 @@ class SpectrumProcessor:
         self.wavelengths = None
 
         self.calibration_file = calibration_file or DEFAULT_CALIBRATION_FILE
-        self.wavelength_cal = None
-        self.reciprocal_cal = None
+        # parameters_cal.txt (units: see instruments/calibration.py)
+        self.wavelength_cal = None   # row 0: wavelength [µm]
+        self.reciprocal_cal = None   # row 1: stage pseudo-frequency [1/mm]
         self._load_calibration()
 
     def _load_calibration(self):

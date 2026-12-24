@@ -66,8 +66,9 @@ class HyperspectralProcessor:
 
     def __init__(self, calibration_file=None):
         self.calibration_file = calibration_file or DEFAULT_CALIBRATION_FILE
-        self.wavelength_cal = None
-        self.reciprocal_cal = None
+        # parameters_cal.txt (units: see instruments/calibration.py)
+        self.wavelength_cal = None   # row 0: wavelength [µm]
+        self.reciprocal_cal = None   # row 1: stage pseudo-frequency [1/mm]
         self._load_calibration()
 
     def _load_calibration(self):
@@ -113,7 +114,7 @@ class HyperspectralProcessor:
         return 1.0 / frequencies
 
     def pseudo_frequencies(self, wavelengths_um):
-        """Stage pseudo-frequency axis (1/mm reciprocal, the DFT frequency axis
+        """Stage pseudo-frequency axis [1/mm] (the DFT frequency axis
         after the FT over motor positions) for each wavelength. Inverse of
         _freq_to_wavelength -- lets callers recover the `f` axis from the saved
         wavelength axis."""
